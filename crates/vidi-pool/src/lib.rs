@@ -405,6 +405,14 @@ pub enum ObligationState {
     Burned,
 }
 
+/// Unix seconds - the wall-clock anchor persisted on an obligation row.
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 /// One finder round: the forwarding obligation attached to an accepted
 /// (or index-adjudicated) block.
 #[derive(Clone, Debug)]
@@ -415,6 +423,14 @@ pub struct Obligation {
     /// expected forward = the height's 70% miner coinbase (`coinbase_for`)
     pub expected: u64,
     pub opened_at_h: u64,
+    /// Wall-clock opening time (unix seconds) - PERSISTED, unlike the
+    /// `opened_at` anchor below (which is per-process and deliberately
+    /// refreshed on load). It is the anchor the relay pacing gate falls back
+    /// to when the pool's in-memory attempt map is empty, i.e. right after a
+    /// restart: without it a duplicate candidate for a height whose first
+    /// candidate is still under committee verification slips through the
+    /// pacing window and buys a second committee round for one height.
+    pub opened_at_wall: u64,
     /// tip height at which liquidity was first observed; None until then
     pub liq_h: Option<u64>,
     /// Wall-clock anchors for the time deadlines. The env knobs are named in
@@ -446,6 +462,7 @@ impl Obligation {
             finder: finder.to_string(),
             expected,
             opened_at_h: tip_h,
+            opened_at_wall: unix_now(),
             liq_h: None,
             opened_at: Some(Instant::now()),
             liq_at: None,

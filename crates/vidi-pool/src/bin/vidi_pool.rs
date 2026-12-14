@@ -254,6 +254,7 @@ fn save_obligations_to(path: &Path, obs: &[Obligation]) {
                 "finder": o.finder,
                 "expected": o.expected,
                 "opened_at_h": o.opened_at_h,
+                "opened_at_wall": o.opened_at_wall,
                 "liq_h": o.liq_h,
                 "state": obligation_state_str(o.state),
                 "funded_tx": o.funded_tx,
@@ -301,11 +302,21 @@ fn load_obligations_from(path: &Path, obs: &mut Vec<Obligation>) -> Result<(), S
         // The wall-clock anchors are not persisted: a restored round gets
         // fresh ones (conservative — this process never strikes a window it
         // did not witness; a Liquid round restarts its hours clock here).
+        // The EXCEPTION is the relay pacing anchor: it IS persisted (older
+        // rows carry none), and a row that lacks it is migrated to "now" at
+        // load — the conservative side of the trade, since the height then
+        // stays held for one pacing window after the restart instead of
+        // letting a duplicate candidate straight back onto the wire.
+        let opened_at_wall = match e["opened_at_wall"].as_u64() {
+            Some(w) if w > 0 => w,
+            _ => now_unix(),
+        };
         obs.push(Obligation {
             height,
             finder,
             expected,
             opened_at_h,
+            opened_at_wall,
             liq_h,
             opened_at: Some(Instant::now()),
             liq_at: if state == ObligationState::Liquid {
@@ -1683,6 +1694,34 @@ fn merge_round_rosters(rounds: &[BatchRound]) -> Vec<(String, u64)> {
     merged
 }
 
+/// The relay pacing decision for a round the pool has already seen.
+///
+/// Two anchors, in order:
+///   1. `attempt` — this process's own last relay attempt for the round
+///      (the precise anchor while the pool has been up);
+///   2. `opened_at_wall` — the round's PERSISTED wall-clock opening, used
+///      when the in-memory map has no entry (right after a restart).
+///
+/// Returns (waited_seconds, ready_to_relay_again). The window must cover the
+/// ORDERING's verification budget: the relay is asynchronous (the follower
+/// answers "forwarded" at once), so the pool cannot see the ordering still
+/// verifying the candidate it forwarded — a shorter window lets a second
+/// candidate for the same height onto the wire, and the ordering then
+/// verifies one height twice.
+fn relay_pacing(
+    attempt: Option<Instant>,
+    opened_at_wall: u64,
+    now: Instant,
+    now_unix: u64,
+    window_s: u64,
+) -> (u64, bool) {
+    let waited = match attempt {
+        Some(t) => now.saturating_duration_since(t).as_secs(),
+        None => now_unix.saturating_sub(opened_at_wall),
+    };
+    (waited, waited >= window_s)
+}
+
 fn route_hit(p: &mut Pool, hit: &Value) -> String {
     let face_hex = hit["face"].as_str().unwrap_or("").to_string();
     let face = match tnet_core::tx::hex_to_bytes(&face_hex) {
@@ -1716,7 +1755,24 @@ fn route_hit(p: &mut Pool, hit: &Value) -> String {
     // paced at 180s so a pending verify is not flooded. Funded/Paid rounds
     // are never touched (money may have moved).
     if p.cfg.settle_on && gate_tip < block.header.height {
-        const RELAY_RETRY_S: u64 = 180;
+        // The pacing window must cover the ORDERING's verification budget
+        // (the node's VERIFY_TOTAL_SECS = 600s): the relay here is
+        // ASYNCHRONOUS - the follower returns "forwarded" at once, so the
+        // pool cannot see that the ordering is still verifying the
+        // candidate it just forwarded. With a 180s window the round was
+        // dropped and re-opened while that verification was still running,
+        // and the fresh relay put a SECOND candidate for the same height on
+        // the wire: the ordering then verified one height twice (two
+        // committee rounds, both legs), and the next valid height queued
+        // behind both - the 2026-12-14 ten-minute chain freeze (h=648
+        // accepted 13:28:07Z, h=649 accepted 13:38:34Z, and the miner log
+        // carries two DISTINCT candidate seeds for h=648 - two candidates,
+        // one height). The duplicate is refused here instead of being paid
+        // for twice. The cost: a round whose candidate never lands holds its
+        // height for the full budget (a dead round waited 3 minutes before,
+        // now 11) - the same trade the ordering itself makes, and cheaper
+        // than the double committee window it used to buy.
+        const RELAY_RETRY_S: u64 = 660;
         let finder_now = tnet_core::tx::hex(&block.header.miner);
         let key = (finder_now.clone(), block.header.height);
         let stale = p.obligations.iter().position(|o| {
@@ -1729,15 +1785,19 @@ fn route_hit(p: &mut Pool, hit: &Value) -> String {
         });
         if stale.is_some() {
             let now = Instant::now();
-            let ready = p
-                .hit_retry_at
-                .get(&key)
-                .map(|t| now.duration_since(*t).as_secs() >= RELAY_RETRY_S)
-                .unwrap_or(true);
+            // The anchor: this process's own last attempt for the round when
+            // it has one, else the PERSISTED wall-clock opening of the round
+            // (the in-memory map is empty right after a restart, and without
+            // the persisted anchor the first duplicate after a restart walks
+            // straight onto the wire and buys a second committee round).
+            let (waited, ready) = relay_pacing(
+                p.hit_retry_at.get(&key).copied(),
+                p.obligations[stale.unwrap()].opened_at_wall,
+                now,
+                now_unix(),
+                RELAY_RETRY_S,
+            );
             if !ready {
-                let waited = now
-                    .duration_since(*p.hit_retry_at.get(&key).unwrap_or(&now))
-                    .as_secs();
                 let left = RELAY_RETRY_S.saturating_sub(waited);
                 return json!({"hit": {"ok": false, "err": format!(
                     "round h={} verification pending; retry in {left}s",
@@ -5042,6 +5102,7 @@ mod settle_pins {
                 finder: "ab".repeat(33),
                 expected: 35_000_000_000,
                 opened_at_h: 369,
+                opened_at_wall: 1,
                 liq_h: None,
                 opened_at: Some(std::time::Instant::now()),
                 liq_at: None,
@@ -5055,6 +5116,7 @@ mod settle_pins {
                 finder: "cd".repeat(33),
                 expected: 35_000_000_000,
                 opened_at_h: 365,
+                opened_at_wall: 1,
                 liq_h: Some(366),
                 opened_at: Some(std::time::Instant::now()),
                 liq_at: Some(std::time::Instant::now()),
@@ -5302,5 +5364,115 @@ mod payout_replay_decision_tests {
             payout_replay_decision(100_000, 3, false, true, false),
             PayoutReplayDecision::Park
         );
+    }
+}
+
+#[cfg(test)]
+mod relay_pacing_tests {
+    use super::*;
+
+    const WINDOW: u64 = 660;
+
+    /// The in-memory attempt time is the precise anchor while the pool has
+    /// been up; the persisted wall-clock opening takes over when that map has
+    /// no entry (right after a restart).
+    #[test]
+    fn pacing_prefers_the_live_attempt_anchor_and_falls_back_to_the_persisted_one() {
+        let now = Instant::now();
+        let now_unix = 1_000_000;
+
+        // (1) live attempt 10s ago, persisted opening 10 minutes ago:
+        // the LIVE anchor wins, so the round is still inside its window.
+        let (waited, ready) = relay_pacing(
+            Some(now - Duration::from_secs(10)),
+            now_unix - 600,
+            now,
+            now_unix,
+            WINDOW,
+        );
+        assert_eq!(waited, 10);
+        assert!(!ready, "a round attempted 10s ago is not ready to re-relay");
+
+        // (2) no live attempt (post-restart): the persisted opening is the
+        // anchor — a round opened 100s ago is still inside the window.
+        let (waited, ready) = relay_pacing(None, now_unix - 100, now, now_unix, WINDOW);
+        assert_eq!(waited, 100);
+        assert!(
+            !ready,
+            "after a restart the persisted anchor must still hold the height"
+        );
+
+        // (3) no live attempt, and the round was opened long ago: ready.
+        let (waited, ready) = relay_pacing(None, now_unix - 700, now, now_unix, WINDOW);
+        assert_eq!(waited, 700);
+        assert!(ready, "a round opened before the window may relay again");
+    }
+
+    /// A ledger row written before the field existed loads with a migrated
+    /// anchor (now), so the height is NOT immediately re-relayable — the
+    /// conservative side of the trade.
+    #[test]
+    fn old_rows_without_the_wall_anchor_migrate_to_now_and_hold_the_height() {
+        let dir = std::env::temp_dir().join(format!("pool-wall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("obligations.json");
+        let finder = "ab".repeat(33);
+        let body = serde_json::json!({
+            "v": 1,
+            "obligations": [{
+                "height": 370,
+                "finder": finder,
+                "expected": 35_000_000_000u64,
+                "opened_at_h": 369,
+                "liq_h": null,
+                "state": "Liquid",
+                "funded_tx": null,
+                "paid_tx": null,
+                "fwd_strikes": 0,
+            }]
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).expect("write");
+
+        let mut obs: Vec<Obligation> = Vec::new();
+        load_obligations_from(&path, &mut obs).expect("load");
+        assert_eq!(obs.len(), 1);
+        let migrated = obs[0].opened_at_wall;
+        assert!(
+            migrated > 0,
+            "the migrated anchor must be set, not left at zero"
+        );
+        // and it is NOW: a migrated row must not allow an immediate re-relay
+        let (waited, ready) = relay_pacing(None, migrated, Instant::now(), now_unix(), WINDOW);
+        assert!(!ready, "a migrated row must hold its height for one window");
+        assert_eq!(waited, 0, "a freshly migrated row has waited zero seconds");
+
+        // the round opens with a live wall anchor
+        let opened = Obligation::new(371, &finder, 35_000_000_000, 370);
+        assert!(opened.opened_at_wall > 0, "a new round stamps its wall anchor");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The persisted row carries the anchor, so a restart does not lose it.
+    #[test]
+    fn the_wall_anchor_survives_a_save_and_load_round_trip() {
+        let dir = std::env::temp_dir().join(format!("pool-wall-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("obligations.json");
+        let finder = "cd".repeat(33);
+        let mut opened = Obligation::new(372, &finder, 35_000_000_000, 371);
+        opened.opened_at_wall = 1_700_000_000; // a fixed stamp we can look for
+        let rows = vec![opened];
+        save_obligations_to(&path, &rows);
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(
+            text.contains("1700000000"),
+            "the wall anchor must be persisted: {text}"
+        );
+        let mut back: Vec<Obligation> = Vec::new();
+        load_obligations_from(&path, &mut back).expect("load");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].opened_at_wall, 1_700_000_000);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
