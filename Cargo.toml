@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["crates/vidi-pool"]
+
+[profile.release]
+opt-level = 3
+
+# vidi-pool — pooled mining for VIDI (application repo: "small miners, smooth
+# payouts"). Miners credit shares (units meeting a share target weaker than
+# the network target); the pool forwards network-target blocks to the node
+# and splits the miner coinbase pro-rata. Zero pool fee by default — the
+# protocol's permanent 70/30/0 split is untouched.

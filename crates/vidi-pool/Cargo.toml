@@ -1,0 +1,33 @@
+[package]
+name = "vidi-pool"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/vidichain/vidi-pool"
+homepage = "https://vidichain.com"
+description = "Share-based mining pool for the VIDI testnet: pro-rata payouts from the 70% miner coinbase"
+keywords = ["mining-pool", "payouts", "shares", "vidi"]
+categories = ["command-line-utilities", "network-programming"]
+
+[[bin]]
+name = "vidi-pool"
+path = "src/bin/vidi_pool.rs"
+
+[dependencies]
+tnet-core = { path = "../../../vidi-node/crates/tnet-core" }
+serde_json = "1"
+sha2 = "0.10"
+# TCP keepalive on accepted sockets: a peer that vanishes without FIN (the
+# last-mile reset shape) otherwise holds its per-IP connection slot forever.
+socket2 = "0.5"
+# pool v0.4: the payout batch rides the sdk's ONE builder face
+# (canonical validation + version-byte gate + sign_checked), and the
+# settlement receipt is an acta.v2 envelope signed in-process.
+vidi-sdk = { path = "../../../vidi-sdk/crates/vidi-sdk" }
+vidi-acta = { path = "../../../vidi-acta/crates/vidi-acta" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints.rust]
+unsafe_code = "forbid"
