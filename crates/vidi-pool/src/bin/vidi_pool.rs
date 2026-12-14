@@ -469,11 +469,12 @@ fn sweep_expired_bans(
     expired
 }
 
-fn save_excess_to(path: &Path, v: &[ExcessFwd]) {
-    let body = serde_json::json!({"v": 1, "excess": v
+fn save_excess_to(path: &Path, v: &[ExcessFwd], refunded: &[String]) {
+    let body = serde_json::json!({"v": 2, "excess": v
         .iter()
         .map(|e| serde_json::json!({"tx_id": e.tx_id, "finder": e.finder, "amount": e.amount}))
-        .collect::<Vec<_>>()});
+        .collect::<Vec<_>>(),
+        "refunded": refunded});
     let text = match serde_json::to_string_pretty(&body) {
         Ok(t) => t,
         Err(e) => {
@@ -488,7 +489,11 @@ fn save_excess_to(path: &Path, v: &[ExcessFwd]) {
     eprintln!("pool: could not persist the excess ledger to {}", path.display());
 }
 
-fn load_excess_from(path: &Path, v: &mut Vec<ExcessFwd>) -> Result<(), String> {
+fn load_excess_from(
+    path: &Path,
+    v: &mut Vec<ExcessFwd>,
+    refunded: &mut Vec<String>,
+) -> Result<(), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -502,7 +507,42 @@ fn load_excess_from(path: &Path, v: &mut Vec<ExcessFwd>) -> Result<(), String> {
             amount: e["amount"].as_u64().ok_or("amount")?,
         });
     }
+    // v2: the refunded-tx history. A v1 file carries none — that is a clean
+    // empty history, not damage.
+    if let Some(arr) = j["refunded"].as_array() {
+        for t in arr {
+            if let Some(id) = t.as_str() {
+                refunded.push(id.to_string());
+            }
+        }
+    }
     Ok(())
+}
+
+/// The durable dedupe face for excess refunds: a tx id is spent when it
+/// funded a round (fwd_tx_rounds), is waiting in the excess ledger, or was
+/// already refunded. One on-chain transfer is the finder's money exactly
+/// once (2026-12-14: the same tx was re-recorded and re-refunded — the
+/// ledger drains on every payout batch, so only the history closes it).
+fn tx_closed(p: &Pool, tx_id: &str) -> bool {
+    p.fwd_tx_rounds.contains_key(tx_id)
+        || p.excess_fwd.iter().any(|e| e.tx_id == tx_id)
+        || p.excess_refunded.iter().any(|t| t == tx_id)
+}
+
+/// Record one verified excess transfer — ONE row per on-chain tx id. Returns
+/// true when a new row was pushed (and persisted); a repeat is a no-op.
+fn record_excess_fwd(p: &mut Pool, tx_id: &str, finder: &str, amount: u64) -> bool {
+    if tx_closed(p, tx_id) {
+        return false;
+    }
+    p.excess_fwd.push(ExcessFwd {
+        tx_id: tx_id.to_string(),
+        finder: finder.to_string(),
+        amount,
+    });
+    save_excess_to(&excess_path(), &p.excess_fwd, &p.excess_refunded);
+    true
 }
 
 fn rosters_path() -> std::path::PathBuf {
@@ -791,6 +831,12 @@ struct Pool {
     /// verified finder->wallet transfers no obligation consumed; refunded
     /// with the next batch payout (see ExcessFwd)
     excess_fwd: Vec<ExcessFwd>,
+    /// tx ids whose excess refund has already paid out. The pending ledger is
+    /// drained on every refund batch, so this durable history is what stops
+    /// the watcher from re-recording — and re-refunding — the same on-chain
+    /// transfer (2026-12-14: tx 6e54634c was refunded 11 times, f666bb18 5
+    /// times, 2b1515d6 3 times: the ledger re-filled with the same tx ids).
+    excess_refunded: Vec<String>,
     /// tx_id -> the round height its forward funded. One tx
     /// funds at most ONE round; a finder paying separately for two rounds
     /// (two txs) still passes — the key is the tx, never the finder.
@@ -1174,6 +1220,7 @@ fn main() {
         banned_at: HashMap::new(),
         pending_fwd_tx: HashMap::new(),
             excess_fwd: Vec::new(),
+            excess_refunded: Vec::new(),
         payout_flight: None,
         payout_tx_ids: HashSet::new(),
         payouts_signed: 0,
@@ -1198,8 +1245,15 @@ fn main() {
     // is fail-closed (move it aside deliberately, never start empty).
     {
         let mut p = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Err(e) = load_excess_from(&excess_path(), &mut p.excess_fwd) {
-            eprintln!("pool: excess ledger restore failed: {e}");
+        {
+            let mut ex_pending: Vec<ExcessFwd> = Vec::new();
+            let mut ex_refunded: Vec<String> = Vec::new();
+            if let Err(e) = load_excess_from(&excess_path(), &mut ex_pending, &mut ex_refunded) {
+                eprintln!("pool: excess ledger restore failed: {e}");
+            } else {
+                p.excess_fwd = ex_pending;
+                p.excess_refunded = ex_refunded;
+            }
         }
         let mut counters = PoolCounters::default();
         if let Err(e) = load_state_from(&obligations_path(), &mut p.obligations, &mut counters) {
@@ -1978,15 +2032,33 @@ type BatchRound = (u64, String, u64, Vec<(String, u64)>);
 /// pins hold the sum and the finder matching.
 fn apply_excess_refunds(
     excess: &mut Vec<ExcessFwd>,
+    refunded_history: &mut Vec<String>,
     merged: &mut Vec<(String, u64)>,
 ) -> Vec<ExcessFwd> {
+    // One on-chain transfer is refunded at most once, ever: the pending
+    // ledger can hold a duplicate row (a tx seen by two watcher passes
+    // before the dedupe existed) and a tx id the history already paid is
+    // never paid again. The drained rows are folded into the durable
+    // history (bounded) so the watcher can never re-fill the ledger with
+    // the same tx.
     let mut refunded = Vec::new();
     for e in std::mem::take(excess) {
+        if refunded.iter().any(|r: &ExcessFwd| r.tx_id == e.tx_id)
+            || refunded_history.iter().any(|t| t == &e.tx_id)
+        {
+            continue;
+        }
         match merged.iter_mut().find(|(a, _)| *a == e.finder) {
             Some((_, v)) => *v += e.amount,
             None => merged.push((e.finder.clone(), e.amount)),
         }
+        refunded_history.push(e.tx_id.clone());
         refunded.push(e);
+    }
+    const EXCESS_HISTORY_CAP: usize = 8192;
+    if refunded_history.len() > EXCESS_HISTORY_CAP {
+        let drop_n = refunded_history.len() - EXCESS_HISTORY_CAP;
+        refunded_history.drain(0..drop_n);
     }
     refunded
 }
@@ -2307,20 +2379,16 @@ fn route_fwd(p: &mut Pool, fw: &Value, conn_addr: Option<&str>) -> String {
             if matches!(gate_state, ObligationState::Funded | ObligationState::Paid) {
                 return match verify_fwd(p, &addr, height, &tx_id) {
                     FwdVerdict::L1(amount) => {
-                        p.excess_fwd.push(ExcessFwd {
-                            tx_id: tx_id.clone(),
-                            finder: addr.clone(),
-                            amount,
-                        });
-                        save_excess_to(&excess_path(), &p.excess_fwd);
-                        eprintln!(
-                            "pool: excess fwd recorded tx {} finder {} amount {} (round h={} {})",
-                            tx_id,
-                            addr,
-                            amount,
-                            height,
-                            obligation_state_str(gate_state)
-                        );
+                        if record_excess_fwd(p, &tx_id, &addr, amount) {
+                            eprintln!(
+                                "pool: excess fwd recorded tx {} finder {} amount {} (round h={} {})",
+                                tx_id,
+                                addr,
+                                amount,
+                                height,
+                                obligation_state_str(gate_state)
+                            );
+                        }
                         json!({"fwd": {"ok": false, "excess_recorded": amount, "err":
                             "round already funded/paid - the verified transfer is recorded \
                              as excess; the next settlement sweep refunds it"}})
@@ -2449,12 +2517,7 @@ fn apply_fwd(
         // the window closed under this tx (another tx funded the round, or
         // the round reached Funded/Paid first): the verified transfer is the
         // finder's own money — record it, the next sweep refunds it
-        p.excess_fwd.push(ExcessFwd {
-            tx_id: tx_id.to_string(),
-            finder: finder.to_string(),
-            amount: verified_amount,
-        });
-        save_excess_to(&excess_path(), &p.excess_fwd);
+        let _ = record_excess_fwd(p, tx_id, finder, verified_amount);
         return json!({"fwd": {"ok": false, "excess_recorded": verified_amount, "err":
             "outside the forwarding window - the verified transfer is recorded as excess; \
              the next settlement sweep refunds it"}})
@@ -2728,9 +2791,10 @@ fn settle_and_pay(p: &mut Pool, height: u64, finder: &str) -> Value {
     // time" with one flight. Error paths after this point park the whole
     // batch loudly (unpaid_roster carries the refunds) — the same trade the
     // rounds' build-time Paid marking makes.
-    let excess_refunds = apply_excess_refunds(&mut p.excess_fwd, &mut merged);
+    let excess_refunds =
+        apply_excess_refunds(&mut p.excess_fwd, &mut p.excess_refunded, &mut merged);
     if !excess_refunds.is_empty() {
-        save_excess_to(&excess_path(), &p.excess_fwd);
+        save_excess_to(&excess_path(), &p.excess_fwd, &p.excess_refunded);
         for e in &excess_refunds {
             eprintln!(
                 "pool: excess refund riding batch payout: tx {} finder {} {}",
@@ -3430,7 +3494,7 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                             // refused ("tx ... already funded round h=...") —
                             // with the skip, a refusal line means a real
                             // anomaly instead of a repeat of the same offer.
-                            if !tx_offerable(&p.fwd_tx_rounds, &txid) {
+                            if tx_closed(&p, &txid) {
                                 continue;
                             }
                             let Some(amount) = moves else { continue };
@@ -3444,15 +3508,11 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                             if obl.state != ObligationState::Liquid {
                                 // the round funded/paid while this tx flew:
                                 // the verified transfer is excess (h=518)
-                                p.excess_fwd.push(ExcessFwd {
-                                    tx_id: txid.clone(),
-                                    finder: finder.clone(),
-                                    amount,
-                                });
-                                save_excess_to(&excess_path(), &p.excess_fwd);
-                                eprintln!(
-                                    "pool: excess fwd recorded tx {txid} amount {amount} (round h={h} funded/paid before landing)"
-                                );
+                                if record_excess_fwd(&mut p, &txid, &finder, amount) {
+                                    eprintln!(
+                                        "pool: excess fwd recorded tx {txid} amount {amount} (round h={h} funded/paid before landing)"
+                                    );
+                                }
                                 continue;
                             }
                             if amount < obl.expected.saturating_sub(p.cfg.settle_cfg.fee_allowance)
@@ -3493,7 +3553,17 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                                 let p = state
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                p.fwd_tx_rounds.clone()
+                                // Spent = bound to a round, waiting in the
+                                // excess ledger, or already refunded — one
+                                // on-chain transfer is offered at most once.
+                                let mut spent = p.fwd_tx_rounds.clone();
+                                for e in &p.excess_fwd {
+                                    spent.insert(e.tx_id.clone(), 0);
+                                }
+                                for t in &p.excess_refunded {
+                                    spent.insert(t.clone(), 0);
+                                }
+                                spent
                             };
                             let Some(ar) =
                                 line_json_call(&ix, &json!({"addr": {"a": display_addr(&wallet_addr), "limit": 200}}), 10)
@@ -3548,22 +3618,18 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                             if obl.state != ObligationState::Liquid {
                                 // the round funded/paid while this tx flew:
                                 // the verified transfer is excess (h=518)
-                                p.excess_fwd.push(ExcessFwd {
-                                    tx_id: txid.clone(),
-                                    finder: finder.clone(),
-                                    amount: ev_amount,
-                                });
-                                save_excess_to(&excess_path(), &p.excess_fwd);
-                                eprintln!(
-                                    "pool: excess fwd recorded tx {txid} amount {ev_amount} (round h={h} funded/paid before landing)"
-                                );
+                                if record_excess_fwd(&mut p, &txid, &finder, ev_amount) {
+                                    eprintln!(
+                                        "pool: excess fwd recorded tx {txid} amount {ev_amount} (round h={h} funded/paid before landing)"
+                                    );
+                                }
                                 continue;
                             }
                             // A binding made while the index calls ran (this
-                            // tx funded another round) must not be re-offered:
-                            // one tx funds exactly one round, so the offer
-                            // could only be refused.
-                            if !tx_offerable(&p.fwd_tx_rounds, &txid) {
+                            // tx funded another round), or an excess ledger
+                            // row created in the meantime, must not be
+                            // re-offered: one on-chain transfer is spent once.
+                            if tx_closed(&p, &txid) {
                                 continue;
                             }
                             let tip_h = p.tip_height();
@@ -4026,6 +4092,7 @@ mod spot_audit_pins {
             banned_at: HashMap::new(),
             pending_fwd_tx: HashMap::new(),
             excess_fwd: Vec::new(),
+            excess_refunded: Vec::new(),
             payout_flight: None,
             payout_tx_ids: HashSet::new(),
             payouts_signed: 0,
@@ -4833,6 +4900,7 @@ mod settle_pins {
             banned_at: HashMap::new(),
             pending_fwd_tx: HashMap::new(),
             excess_fwd: Vec::new(),
+            excess_refunded: Vec::new(),
             payout_flight: None,
             payout_tx_ids: HashSet::new(),
             payouts_signed: 0,
@@ -5126,7 +5194,8 @@ mod settle_pins {
             ExcessFwd { tx_id: "tx-c".into(), finder: "finder2".into(), amount: 11_000_000 },
         ];
         let mut merged = vec![("finder1".into(), 70_000_000_000)];
-        let refunded = apply_excess_refunds(&mut excess, &mut merged);
+        let mut history: Vec<String> = Vec::new();
+        let refunded = apply_excess_refunds(&mut excess, &mut history, &mut merged);
         assert_eq!(refunded.len(), 3);
         assert!(excess.is_empty(), "ledger drained");
         // finder1: 70e9 payout + 70e9 excess = 140e9; finder2 appended
@@ -5134,6 +5203,106 @@ mod settle_pins {
             ("finder1".into(), 140_000_000_000),
             ("finder2".into(), 11_000_000),
         ]);
+        assert_eq!(history.len(), 3, "the drained tx ids are remembered");
+    }
+
+    /// 2026-12-14 regression (the live duplicate-refund batches: tx
+    /// 6e54634c refunded 11x, f666bb18 5x, 2b1515d6 3x): one on-chain
+    /// transfer is refunded at most once. A duplicate ledger row collapses
+    /// in the same batch, and a tx id the history already paid is never
+    /// paid again even if the watcher re-records it later.
+    #[test]
+    fn excess_refunds_pay_each_tx_id_at_most_once() {
+        let mut excess = vec![
+            ExcessFwd { tx_id: "tx-a".into(), finder: "finder1".into(), amount: 35_000_000_000 },
+            ExcessFwd { tx_id: "tx-a".into(), finder: "finder1".into(), amount: 35_000_000_000 },
+            ExcessFwd { tx_id: "tx-a".into(), finder: "finder1".into(), amount: 35_000_000_000 },
+            ExcessFwd { tx_id: "tx-b".into(), finder: "finder1".into(), amount: 35_000_000_000 },
+        ];
+        let mut history: Vec<String> = Vec::new();
+        let mut merged: Vec<(String, u64)> = Vec::new();
+        let refunded = apply_excess_refunds(&mut excess, &mut history, &mut merged);
+        assert_eq!(refunded.len(), 2, "the duplicate rows collapse to one per tx id");
+        assert_eq!(merged, vec![("finder1".into(), 70_000_000_000)], "two unique txs");
+        assert_eq!(history, vec!["tx-a".to_string(), "tx-b".to_string()]);
+        // the ledger refills with an already-paid tx id: the history refuses it
+        let mut excess2 = vec![
+            ExcessFwd { tx_id: "tx-a".into(), finder: "finder1".into(), amount: 35_000_000_000 },
+        ];
+        let mut merged2: Vec<(String, u64)> = Vec::new();
+        let refunded2 = apply_excess_refunds(&mut excess2, &mut history, &mut merged2);
+        assert!(refunded2.is_empty(), "a tx the history paid is never paid again");
+        assert!(merged2.is_empty(), "nothing added to the payout");
+    }
+
+    /// The duplicate-record guard: the watcher seeing the same tx again (or
+    /// a record request for a tx that already funded a round) is a no-op —
+    /// one ledger row per tx id. `tx_closed` is the single predicate the
+    /// pending pass, the generic scan and the recorder share.
+    #[test]
+    fn record_excess_fwd_dedupes_by_tx_id_and_marks_the_tx_closed() {
+        let mut p = funded_pool(155, 1_000);
+        assert!(record_excess_fwd(&mut p, "tx-x", "finder1", 35_000_000_000));
+        assert_eq!(p.excess_fwd.len(), 1);
+        assert!(
+            !record_excess_fwd(&mut p, "tx-x", "finder1", 35_000_000_000),
+            "a second record of the same tx is a no-op"
+        );
+        assert_eq!(p.excess_fwd.len(), 1, "still one ledger row");
+        assert!(tx_closed(&p, "tx-x"), "a recorded excess tx is closed");
+        // a tx that funded a round is closed even if never excess
+        p.fwd_tx_rounds.insert("tx-bound".into(), 155);
+        assert!(tx_closed(&p, "tx-bound"));
+        assert!(!tx_closed(&p, "tx-fresh"), "an unknown tx is still offerable");
+        // a refunded tx stays closed after its ledger row is drained
+        let mut merged: Vec<(String, u64)> = Vec::new();
+        let _ = apply_excess_refunds(&mut p.excess_fwd, &mut p.excess_refunded, &mut merged);
+        assert!(p.excess_fwd.is_empty(), "the ledger drained");
+        assert!(tx_closed(&p, "tx-x"), "the history keeps the tx closed");
+        assert!(!record_excess_fwd(&mut p, "tx-x", "finder1", 35_000_000_000));
+        assert!(p.excess_fwd.is_empty(), "no re-record after the refund");
+        // record_excess_fwd persists to the relative excess file; this unit
+        // test leaves no ledger artifact behind
+        let _ = std::fs::remove_file("excess_fwd.json");
+    }
+
+    /// The excess ledger survives a save/load round trip with both faces:
+    /// the pending rows and the refunded-tx history. A v1 file (no
+    /// "refunded" key) loads clean with an empty history.
+    #[test]
+    fn excess_ledger_round_trips_pending_and_refunded_history() {
+        let dir = std::env::temp_dir().join(format!("pool-excess-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("excess.json");
+        let pending = vec![ExcessFwd {
+            tx_id: "tx-p".into(),
+            finder: "finder1".into(),
+            amount: 35_000_000_000,
+        }];
+        let history = vec!["tx-r".to_string()];
+        save_excess_to(&path, &pending, &history);
+        let mut back = Vec::new();
+        let mut back_hist = Vec::new();
+        load_excess_from(&path, &mut back, &mut back_hist).expect("v2 loads");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].tx_id, "tx-p");
+        assert_eq!(back_hist, vec!["tx-r".to_string()]);
+        // v1 file: pending rows only, empty history
+        let legacy = dir.join("excess-v1.json");
+        std::fs::write(
+            &legacy,
+            serde_json::to_string(&serde_json::json!({"v": 1, "excess": [{
+                "tx_id": "tx-old", "finder": "finder1", "amount": 35_000_000_000u64
+            }]}))
+            .unwrap(),
+        )
+        .expect("write legacy");
+        let mut l = Vec::new();
+        let mut lh = Vec::new();
+        load_excess_from(&legacy, &mut l, &mut lh).expect("v1 loads");
+        assert_eq!(l.len(), 1);
+        assert!(lh.is_empty(), "a v1 file carries no refunded history");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// E6: the stats face discloses the skip honestly — a rounds_skipped
