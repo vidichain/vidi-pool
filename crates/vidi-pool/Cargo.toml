@@ -17,6 +17,13 @@ path = "src/bin/vidi_pool.rs"
 tnet-core = { path = "../../../vidi-node/crates/tnet-core" }
 serde_json = "1"
 sha2 = "0.10"
+# E6 RPC TLS (D0): the pool's node-RPC dial face path-includes the node's
+# transport_tls module, so the TLS stack is pinned to the node's exact
+# versions — one compiled shape everywhere (same pins as vidi-mine,
+# vidi-faucet, vidi-light). Mainnet nodes are TLS-only on every RPC face
+# including localhost; without this face the pool cannot forward on mainnet.
+rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "=0.13.2", default-features = false, features = ["crypto", "pem", "ring"] }
 # TCP keepalive on accepted sockets: a peer that vanishes without FIN (the
 # last-mile reset shape) otherwise holds its per-IP connection slot forever.
 socket2 = "0.5"

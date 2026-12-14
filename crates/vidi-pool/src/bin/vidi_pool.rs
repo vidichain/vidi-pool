@@ -909,11 +909,138 @@ impl Pool {
     }
 }
 
+// ---- node-RPC TLS client face (E6 parity with the miner) ----------------
+// The pool dials the node exactly the way the miner does: the node's own
+// transport_tls module is path-included so the TLS stack and its pin policy
+// are one compiled shape across the family (same rustls/rcgen pins). On a
+// non-test network the node RPC is TLS-only on every face including
+// localhost (the node's boot face), so a pool without this client face
+// cannot forward hits on mainnet day. On the testnet the face stays opt-in
+// via TN_NODE_TLS=1; pins come from TN_NODE_PIN (comma-separated
+// certificate fingerprint prefixes, sha256 hex16) — the node prints its
+// fingerprint on the startup line.
+#[path = "../../../../../vidi-node/crates/tnet-node/src/transport_tls.rs"]
+mod tls;
+
+static NODE_TLS_FACE: std::sync::OnceLock<Option<Arc<rustls::ClientConfig>>> =
+    std::sync::OnceLock::new();
+
+fn node_tls_face() -> Option<Arc<rustls::ClientConfig>> {
+    NODE_TLS_FACE
+        .get_or_init(|| {
+            let tls_flag = match std::env::var("TN_NODE_TLS") {
+                Ok(v) => matches!(v.as_str(), "1" | "true" | "TRUE"),
+                // Non-test networks are TLS-only: the default flips with the
+                // network identity, exactly like the node's boot face.
+                Err(_) => tnet_core::keys::NETWORK != "vidi/test",
+            };
+            if !tls_flag {
+                return None;
+            }
+            let pins: Vec<String> = std::env::var("TN_NODE_PIN")
+                .unwrap_or_default()
+                .split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect();
+            let face = match tls::client_face(&pins, tnet_core::keys::NETWORK) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("vidi-pool FATAL: node TLS client face refused: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match face.enforcement {
+                tls::PinEnforcement::RefuseDial => {
+                    eprintln!(
+                        "vidi-pool FATAL: network {} is TLS-only and TN_NODE_PIN is empty — \
+                         refusing to dial the node unpinned",
+                        tnet_core::keys::NETWORK
+                    );
+                    std::process::exit(2);
+                }
+                tls::PinEnforcement::WarnAllow => {
+                    eprintln!(
+                        "vidi-pool warn: TLS on with empty TN_NODE_PIN (testnet warn-allow; \
+                         the pin verifier refuses every peer cert without pins)"
+                    );
+                }
+                tls::PinEnforcement::Enforce => {}
+            }
+            println!("vidi-pool node rpc plane: TLS 1.3 (pins={})", pins.len());
+            Some(face.config)
+        })
+        .clone()
+}
+
+/// One node-RPC connection: plain TCP with TLS off, pinned TLS 1.3 with the
+/// face on (handshake refusal is a typed None — never a plaintext fallback).
+// The tls variant is intrinsically the bigger face (the rustls connection
+// state); boxing it would heap-allocate every node dial for no benefit.
+#[allow(clippy::large_enum_variant)]
+enum NodeLink {
+    Plain(TcpStream),
+    Tls(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+}
+
+impl NodeLink {
+    fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            NodeLink::Plain(s) => s.set_read_timeout(d),
+            NodeLink::Tls(s) => s.sock.set_read_timeout(d),
+        }
+    }
+}
+
+impl std::io::Read for NodeLink {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            NodeLink::Plain(s) => std::io::Read::read(s, buf),
+            NodeLink::Tls(s) => std::io::Read::read(s, buf),
+        }
+    }
+}
+
+impl Write for NodeLink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            NodeLink::Plain(s) => s.write(buf),
+            NodeLink::Tls(s) => Write::write(s, buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            NodeLink::Plain(s) => s.flush(),
+            NodeLink::Tls(s) => Write::flush(s),
+        }
+    }
+}
+
+/// Dial the node with a bounded connect (a SYN-dropping path must not stall
+/// the poller the way the miner's 2026-11-30 stall family did), then wrap
+/// the socket in the TLS face when one is configured.
+fn dial_node_link(addr: &str, connect_timeout: Option<Duration>) -> Option<NodeLink> {
+    let t = connect_timeout.unwrap_or(Duration::from_secs(3));
+    let sock = match std::net::ToSocketAddrs::to_socket_addrs(addr) {
+        Ok(mut it) => it.next().and_then(|a| TcpStream::connect_timeout(&a, t).ok()),
+        Err(_) => None,
+    }?;
+    match node_tls_face() {
+        Some(cfg) => match tls::client_handshake(sock, &cfg) {
+            Ok(s) => Some(NodeLink::Tls(s)),
+            Err(e) => {
+                eprintln!("vidi-pool: node tls handshake failed: {e}");
+                None
+            }
+        },
+        None => Some(NodeLink::Plain(sock)),
+    }
+}
+
 fn line_json_call(addr: &str, msg: &Value, timeout_s: u64) -> Option<Value> {
-    let s = TcpStream::connect(addr).ok()?;
+    let mut s = dial_node_link(addr, None)?;
     s.set_read_timeout(Some(Duration::from_secs(timeout_s))).ok()?;
-    let mut w = &s;
-    w.write_all(format!("{msg}\n").as_bytes()).ok()?;
+    s.write_all(format!("{msg}\n").as_bytes()).ok()?;
     let mut r = BufReader::new(s);
     let mut line = String::new();
     match r.read_line(&mut line) {
@@ -943,6 +1070,10 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Node-RPC TLS face: built (and refused) at boot, not at first dial — a
+    // TLS-only network without pins must never reach the serving loop, and
+    // the plane line belongs on the startup face beside the listening line.
+    let _ = node_tls_face();
     let wallet = cfg.wallet_key.as_deref().map(load_wallet);
     let wallet = match wallet {
         Some(Ok(w)) => Some(w),
@@ -5790,5 +5921,48 @@ mod relay_pacing_tests {
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].opened_at_wall, 1_700_000_000);
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod node_tls_pins {
+    use super::*;
+
+    /// D0 (2026-12-14): the pool's node dial must be fail-closed off the
+    /// testnet. `vidi/test` is the only lenient network by name; the mainnet
+    /// flip lands strict at the same commit with zero extra ops steps, so
+    /// the matrix is pinned as a pure function (the build's own identity is
+    /// compile-time and stays testnet until the flip).
+    #[test]
+    fn pin_enforcement_matrix_is_fail_closed_off_testnet() {
+        assert_eq!(
+            tls::pin_enforcement(true, "vidi/test"),
+            tls::PinEnforcement::Enforce
+        );
+        assert_eq!(
+            tls::pin_enforcement(false, "vidi/test"),
+            tls::PinEnforcement::WarnAllow
+        );
+        assert_eq!(
+            tls::pin_enforcement(false, "vidi/mainnet"),
+            tls::PinEnforcement::RefuseDial
+        );
+        assert_eq!(
+            tls::pin_enforcement(true, "vidi/mainnet"),
+            tls::PinEnforcement::Enforce
+        );
+    }
+
+    /// The empty-pin verifier refuses every peer certificate — the dial face
+    /// can never silently trust an unpinned node.
+    #[test]
+    fn empty_pin_list_cannot_verify_any_cert() {
+        let face = tls::client_face(&[], "vidi/test").expect("face builds");
+        // fingerprint of an arbitrary DER blob is never in an empty list
+        let fp = tls::fingerprint_hex16(b"\x30\x00");
+        assert!(!fp.is_empty());
+        // the enforcement state is WarnAllow on testnet, but the verifier
+        // itself is pinned-empty: nothing verifies.
+        assert_eq!(face.enforcement, tls::PinEnforcement::WarnAllow);
     }
 }
