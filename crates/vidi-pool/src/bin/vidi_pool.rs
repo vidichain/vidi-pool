@@ -245,7 +245,13 @@ fn obligation_state_from(s: &str) -> Option<ObligationState> {
     })
 }
 
-fn save_obligations_to(path: &Path, obs: &[Obligation]) {
+/// The pool's single state write path: the obligation ledger AND the
+/// cumulative counters ride in ONE file, so a restart restores the whole
+/// operator face from one read and one write — no second source of truth
+/// and no second write path to fall behind. The round counters stay
+/// ledger-derived (the rows are the authority); the counters section
+/// carries only what the ledger cannot re-derive.
+fn save_state_to(path: &Path, obs: &[Obligation], counters: &PoolCounters) {
     let arr: Vec<serde_json::Value> = obs
         .iter()
         .map(|o| {
@@ -263,7 +269,7 @@ fn save_obligations_to(path: &Path, obs: &[Obligation]) {
             })
         })
         .collect();
-    let body = serde_json::json!({"v": 1, "obligations": arr});
+    let body = serde_json::json!({"v": 2, "obligations": arr, "counters": counters_json(counters)});
     let text = match serde_json::to_string_pretty(&body) {
         Ok(t) => t,
         Err(e) => {
@@ -281,13 +287,109 @@ fn save_obligations_to(path: &Path, obs: &[Obligation]) {
     );
 }
 
-fn load_obligations_from(path: &Path, obs: &mut Vec<Obligation>) -> Result<(), String> {
+/// The counters section of the state file. The per-miner maps are written
+/// with sorted keys, so the file stays byte-stable across writes.
+fn counters_json(c: &PoolCounters) -> serde_json::Value {
+    let mut shares = serde_json::Map::new();
+    let mut share_rows: Vec<(&String, &u64)> = c.shares_by_miner.iter().collect();
+    share_rows.sort_by(|a, b| a.0.cmp(b.0));
+    for (a, n) in share_rows {
+        shares.insert(a.clone(), serde_json::json!(n));
+    }
+    let mut cum = serde_json::Map::new();
+    for (a, n) in &c.paid_cum {
+        cum.insert(a.clone(), serde_json::json!(n));
+    }
+    let mut hwm = serde_json::Map::new();
+    for (a, n) in &c.paid_hwm {
+        hwm.insert(a.clone(), serde_json::json!(n));
+    }
+    serde_json::json!({
+        "hits_accepted": c.hits_accepted,
+        "spot_ok": c.spot_ok,
+        "spot_fail": c.spot_fail,
+        "spot_busy": c.spot_busy,
+        "miners": c.miners,
+        "shares_by_miner": shares,
+        "paid_cum": cum,
+        "paid_hwm": hwm,
+    })
+}
+
+/// The counters section, read back. A state file written before the
+/// counters rode along carries no section: that is a clean "no counters
+/// yet", not damage. A section that is present but malformed is reported
+/// to the caller, which says so loudly instead of silently zeroing the
+/// operator face.
+fn counters_from_json(v: &serde_json::Value) -> Result<Option<PoolCounters>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let obj = v.as_object().ok_or("counters is not an object")?;
+    let num = |k: &str| obj.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let map = |k: &str| -> Result<BTreeMap<String, u64>, String> {
+        let mut out = BTreeMap::new();
+        match obj.get(k) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(m) => {
+                let m = m.as_object().ok_or_else(|| format!("{k} is not an object"))?;
+                for (a, n) in m {
+                    out.insert(
+                        a.clone(),
+                        n.as_u64().ok_or_else(|| format!("{k}[{a}] is not a u64"))?,
+                    );
+                }
+            }
+        }
+        Ok(out)
+    };
+    let mut miners = Vec::new();
+    match obj.get("miners") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(a) => {
+            let a = a.as_array().ok_or("miners is not an array")?;
+            for m in a {
+                miners.push(m.as_str().ok_or("a miners entry is not a string")?.to_string());
+            }
+        }
+    }
+    Ok(Some(PoolCounters {
+        hits_accepted: num("hits_accepted"),
+        spot_ok: num("spot_ok"),
+        spot_fail: num("spot_fail"),
+        spot_busy: num("spot_busy"),
+        miners,
+        shares_by_miner: map("shares_by_miner")?,
+        paid_cum: map("paid_cum")?,
+        paid_hwm: map("paid_hwm")?,
+    }))
+}
+
+/// The pool's single state read path: the obligation ledger AND the
+/// cumulative counters come out of the same file. The ledger stays
+/// fail-closed (a damaged ledger must not start an empty book — the caller
+/// refuses to start); the counters are an operator face, so a damaged
+/// section is reported loudly and the face starts at zero rather than
+/// taking the whole pool down.
+fn load_state_from(
+    path: &Path,
+    obs: &mut Vec<Obligation>,
+    counters: &mut PoolCounters,
+) -> Result<(), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("read {}: {e}", path.display())),
     };
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("parse: {e}"))?;
+    match counters_from_json(&v["counters"]) {
+        Ok(Some(c)) => *counters = c,
+        Ok(None) => {}
+        Err(e) => eprintln!(
+            "pool: cumulative counters unreadable in {} ({e}) — the operator face starts at zero",
+            path.display()
+        ),
+    }
     let arr = v["obligations"]
         .as_array()
         .ok_or_else(|| "no obligations array".to_string())?;
@@ -634,6 +736,31 @@ struct ExcessFwd {
     amount: u64,
 }
 
+/// The cumulative operator face — the counters that must NOT reset when the
+/// pool restarts. The round ledger re-derives the round counters (rounds
+/// paid/delinquent/burned, payouts signed, payout net total) from its own
+/// rows; the ones below exist nowhere else, so they ride along with the
+/// ledger in the SAME state file (one file, one write path, one source of
+/// truth). A restart used to zero them, and the operator page read
+/// "hits=0" with an empty miner list for a minute after every deploy.
+#[derive(Debug, Clone, Default)]
+struct PoolCounters {
+    /// Accepted network-target hits (the "hits accepted" tile).
+    hits_accepted: u64,
+    /// Spot-check verdicts: ok / fail / busy.
+    spot_ok: u64,
+    spot_fail: u64,
+    spot_busy: u64,
+    /// Every identity that ever said hello (the "registered miners" tile
+    /// and the roster face).
+    miners: Vec<String>,
+    /// Per-miner accepted-share counter.
+    shares_by_miner: BTreeMap<String, u64>,
+    /// Per-miner cumulative paid atoms and the largest single settlement.
+    paid_cum: BTreeMap<String, u64>,
+    paid_hwm: BTreeMap<String, u64>,
+}
+
 struct Pool {
     cfg: Cfg,
     window: PplnsWindow,
@@ -759,6 +886,25 @@ impl Pool {
         match self.conns.get(addr) {
             Some((tx, _)) => tx.send(line.to_string()).is_ok(),
             None => false,
+        }
+    }
+
+    /// Snapshot of the cumulative counters the ledger cannot re-derive.
+    /// This is what the state file carries beside the obligation rows.
+    fn counters(&self) -> PoolCounters {
+        PoolCounters {
+            hits_accepted: self.hits_accepted,
+            spot_ok: self.spot_ok,
+            spot_fail: self.spot_fail,
+            spot_busy: self.spot_busy,
+            miners: self.miners.clone(),
+            shares_by_miner: self
+                .shares_by_miner
+                .iter()
+                .map(|(a, n)| (a.clone(), *n))
+                .collect(),
+            paid_cum: self.paid_cum.clone(),
+            paid_hwm: self.paid_hwm.clone(),
         }
     }
 }
@@ -924,7 +1070,8 @@ fn main() {
         if let Err(e) = load_excess_from(&excess_path(), &mut p.excess_fwd) {
             eprintln!("pool: excess ledger restore failed: {e}");
         }
-        if let Err(e) = load_obligations_from(&obligations_path(), &mut p.obligations) {
+        let mut counters = PoolCounters::default();
+        if let Err(e) = load_state_from(&obligations_path(), &mut p.obligations, &mut counters) {
             eprintln!(
                 "pool: obligation ledger unreadable ({e}) — refusing to start with an empty ledger"
             );
@@ -937,6 +1084,38 @@ fn main() {
                 obligations_path().display()
             );
         }
+        // Restore the cumulative counters the ledger cannot re-derive: the
+        // hit/spot counters and the miner roster live only in the state
+        // file. A restart used to zero them, so the operator page read
+        // "hits=0" next to an empty miner list right after every deploy.
+        if counters.hits_accepted > 0
+            || counters.spot_ok > 0
+            || counters.spot_fail > 0
+            || counters.spot_busy > 0
+            || !counters.miners.is_empty()
+        {
+            println!(
+                "pool: counters restored ({} hit(s), spot {}/{}/{}, {} miner(s)) from {}",
+                counters.hits_accepted,
+                counters.spot_ok,
+                counters.spot_fail,
+                counters.spot_busy,
+                counters.miners.len(),
+                obligations_path().display()
+            );
+        }
+        p.hits_accepted = counters.hits_accepted;
+        p.spot_ok = counters.spot_ok;
+        p.spot_fail = counters.spot_fail;
+        p.spot_busy = counters.spot_busy;
+        for a in &counters.miners {
+            if !p.miners.contains(a) {
+                p.miners.push(a.clone());
+            }
+        }
+        p.shares_by_miner = counters.shares_by_miner.into_iter().collect();
+        p.paid_cum = counters.paid_cum;
+        p.paid_hwm = counters.paid_hwm;
         // Rebuild the operator counters from the restored ledger: they are
         // process-lifetime counters, so a restart used to report paid=0
         // while the ledger held five Paid rounds. The PPLNS share window is
@@ -1810,7 +1989,7 @@ fn route_hit(p: &mut Pool, hit: &Value) -> String {
                 "pool: dropped unlanded round h={} (state {:?}, tip {}) — a fresh relay may retry",
                 dropped.height, dropped.state, gate_tip
             );
-            save_obligations_to(&obligations_path(), &p.obligations);
+            save_state_to(&obligations_path(), &p.obligations, &p.counters());
         } else if !p.hit_retry_at.contains_key(&key) {
             p.hit_retry_at.insert(key, Instant::now());
         }
@@ -1883,7 +2062,7 @@ fn route_hit(p: &mut Pool, hit: &Value) -> String {
                 // persist the new round immediately: a restart inside the
                 // poller's 15s window must not forget a hit that was just
                 // relayed
-                save_obligations_to(&obligations_path(), &p.obligations);
+                save_state_to(&obligations_path(), &p.obligations, &p.counters());
                 let n = p.obligations.len();
                 json!({"hit": {"ok": true, "height": block.header.height, "settled": [],
                                "round": n, "committed": committed,
@@ -2280,11 +2459,13 @@ fn watch_event_candidate(e: &Value, finder: &str, floor: u64, open_h: u64) -> bo
         && e["tx"].as_str().is_some()
 }
 
-/// One tx funds at most one round. The generic watcher scan runs on a
-/// snapshot of the consumption map; a tx already bound to another height is
-/// skipped, never handed to an older Liquid round.
-fn tx_free_for(used: &HashMap<String, u64>, tx_id: &str, h: u64) -> bool {
-    used.get(tx_id).map(|&ph| ph == h).unwrap_or(true)
+/// One tx funds at most one round: a tx id that is ALREADY bound is never
+/// offered to a round again. The re-offer could only be refused ("tx ...
+/// already funded round h=..."), so skipping it keeps the watcher's
+/// binding-refused lines for real anomalies instead of a repeat of an
+/// offer the pool already answered.
+fn tx_offerable(bound: &HashMap<String, u64>, tx_id: &str) -> bool {
+    !bound.contains_key(tx_id)
 }
 
 /// Settle the funded round over the PPLNS window and execute the payout
@@ -2815,6 +2996,17 @@ fn miner_table_rows(
 }
 
 fn route_stats(p: &mut Pool) -> String {
+    // The committed tile counts the LIVE committed connections, not the
+    // sticky commitment set: an identity stays committed across reconnects,
+    // so counting the set itself reported finders that are long gone (the
+    // tile read 3 while only 2 connections were real). The live count is
+    // the commitment set intersected with the current connections; the
+    // sticky total stays available as an additive field.
+    let committed_live = p
+        .committed
+        .iter()
+        .filter(|a| p.conns.contains_key(*a))
+        .count();
     let rows = miner_table_rows(
         &p.miners,
         &p.window.per_miner_weights(),
@@ -2837,7 +3029,9 @@ fn route_stats(p: &mut Pool) -> String {
         })
         .collect();
     json!({
-        "stats": {"miners": p.miners.len(), "committed": p.committed.len(),
+        "stats": {"miners": p.miners.len(), "committed": committed_live,
+                  "committed_total": p.committed.len(),
+                  "committed_live": committed_live,
                   "window_weight": p.window.total_weight(),
                   "baseline_bits": p.effective_baseline(),
                   "reserve": p.window.reserve, "hits": p.hits_accepted,
@@ -2889,7 +3083,7 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
         // is already saved at creation).
         {
             let p = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            save_obligations_to(&obligations_path(), &p.obligations);
+            save_state_to(&obligations_path(), &p.obligations, &p.counters());
             save_window_to(&window_path(), &p.window);
             save_rosters_to(&rosters_path(), &p.settled_rosters);
         }
@@ -3049,7 +3243,7 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
         // real transfer satisfy every concurrent round — no index means no
         // per-tx source, so the watcher refuses to guess.
         if watch_on {
-            let (watch_list, pending, fwd_used, index_opt, wallet_addr) = {
+            let (watch_list, pending, index_opt, wallet_addr) = {
                 let p = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
                     if p.wallet.is_none() {
@@ -3071,7 +3265,6 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                         .iter()
                         .map(|(tx, (finder, h))| (tx.clone(), finder.clone(), *h))
                         .collect::<Vec<(String, String, u64)>>(),
-                    p.fwd_tx_rounds.clone(),
                     p.cfg.index.clone(),
                     p.wallet.as_ref().map(|w| w.addr_hex.clone()),
                 )
@@ -3100,6 +3293,15 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                             let mut p =
                                 state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                             p.pending_fwd_tx.remove(&txid);
+                            // Watcher hygiene: a tx id that already funded a
+                            // round is never offered again. One tx funds
+                            // exactly one round, so a re-offer could only be
+                            // refused ("tx ... already funded round h=...") —
+                            // with the skip, a refusal line means a real
+                            // anomaly instead of a repeat of the same offer.
+                            if !tx_offerable(&p.fwd_tx_rounds, &txid) {
+                                continue;
+                            }
                             let Some(amount) = moves else { continue };
                             let Some(obl) = p
                                 .obligations
@@ -3151,6 +3353,17 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                             }
                         }
                         for (h, finder, floor) in watch_list {
+                            // The LIVE bound set: one tx funds exactly one
+                            // round, so a tx id that already funded a round
+                            // is never offered again. A pass-wide snapshot
+                            // cannot see a binding this very pass just
+                            // made, so the live map is read per round.
+                            let bound_live: HashMap<String, u64> = {
+                                let p = state
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                p.fwd_tx_rounds.clone()
+                            };
                             let Some(ar) =
                                 line_json_call(&ix, &json!({"addr": {"a": display_addr(&wallet_addr), "limit": 200}}), 10)
                             else {
@@ -3166,7 +3379,7 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                                 }
                                 let ev_amount = e["amount"].as_u64().unwrap_or(0);
                                 let Some(txid) = e["tx"].as_str() else { continue };
-                                if !tx_free_for(&fwd_used, txid, h) {
+                                if !tx_offerable(&bound_live, txid) {
                                     continue;
                                 }
                                 // per-tx re-check: the event face is a summary
@@ -3213,6 +3426,13 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                                 eprintln!(
                                     "pool: excess fwd recorded tx {txid} amount {ev_amount} (round h={h} funded/paid before landing)"
                                 );
+                                continue;
+                            }
+                            // A binding made while the index calls ran (this
+                            // tx funded another round) must not be re-offered:
+                            // one tx funds exactly one round, so the offer
+                            // could only be refused.
+                            if !tx_offerable(&p.fwd_tx_rounds, &txid) {
                                 continue;
                             }
                             let tip_h = p.tip_height();
@@ -3929,8 +4149,10 @@ mod spot_audit_pins {
         banned_at.insert("mid-sentence".to_string(), now - Duration::from_secs(3600));
         banned.insert("legacy-no-record".to_string());
         let released = sweep_expired_bans(&mut banned, &mut banned_at, ttl, now);
+        let mut released_sorted = released.clone();
+        released_sorted.sort();
         assert_eq!(
-            released,
+            released_sorted,
             vec![
                 "legacy-no-record".to_string(),
                 "served".to_string()
@@ -4519,7 +4741,8 @@ mod settle_pins {
 
     /// The watcher's specific-round order: a pending forward binds its own
     /// (finder,height) tx, and the generic scan never hands a tx already
-    /// consumed by another height to an older Liquid round.
+    /// consumed by another height to an older Liquid round. A bound tx is
+    /// never offered again — the re-offer could only be refused.
     #[test]
     fn a_pending_forward_binds_its_own_round_and_consumed_txs_stay_out() {
         let mut p = funded_pool(0, 0);
@@ -4540,14 +4763,18 @@ mod settle_pins {
         );
         p.fwd_tx_rounds.insert("txC".into(), 189);
         assert!(
-            tx_free_for(&p.fwd_tx_rounds, "txC", 189),
-            "its own round may re-match without stealing"
+            !tx_offerable(&p.fwd_tx_rounds, "txC"),
+            "a bound tx is never offered again — its own round included"
+        );
+        p.fwd_tx_rounds.insert("txE".into(), 190);
+        assert!(
+            !tx_offerable(&p.fwd_tx_rounds, "txE"),
+            "a tx bound to another height is not free money either"
         );
         assert!(
-            !tx_free_for(&p.fwd_tx_rounds, "txC", 190),
-            "a consumed tx is not free money for another round"
+            tx_offerable(&p.fwd_tx_rounds, "txD"),
+            "an unbound tx is still offered"
         );
-        assert!(tx_free_for(&p.fwd_tx_rounds, "txD", 190));
     }
 
     /// The bootstrap gate's boundary: the finder must cover the forward plus
@@ -4790,6 +5017,94 @@ mod settle_pins {
         assert_eq!(v["stats"]["rounds_paid"], 0);
         assert_eq!(v["stats"]["rounds"][0]["state"], "Skipped");
         assert!(v["stats"]["rounds"][0]["paid_tx"].is_null());
+    }
+
+    /// The committed tile is the LIVE face: the commitment set is sticky
+    /// (an identity stays committed across reconnects), so counting the set
+    /// itself reported finders that are long gone — the tile read 3 while
+    /// only 2 connections were real. The live count is the committed set
+    /// intersected with the current connections; the sticky total rides
+    /// along as an additive field (no existing field is removed).
+    #[test]
+    fn the_committed_tile_counts_only_live_committed_connections() {
+        let mut p = funded_pool(153, 1_000);
+        let (tx, _rx) = std::sync::mpsc::channel::<String>();
+        p.committed.insert("live-1".into());
+        p.committed.insert("live-2".into());
+        p.committed.insert("gone-3".into());
+        p.conns.insert("live-1".into(), (tx.clone(), 1u64));
+        p.conns.insert("live-2".into(), (tx, 2u64));
+        let stats = route_stats(&mut p);
+        let v: Value = serde_json::from_str(&stats).expect("stats is line-JSON");
+        assert_eq!(
+            v["stats"]["committed"], 2,
+            "only the live committed connections count: {stats}"
+        );
+        assert_eq!(v["stats"]["committed_live"], 2);
+        assert_eq!(
+            v["stats"]["committed_total"], 3,
+            "the sticky commitment set stays visible: {stats}"
+        );
+    }
+
+    /// The cumulative counters ride in the SAME state file as the
+    /// obligation ledger: one file, one write path, one source of truth.
+    /// A restart restores them, so the operator page does not read
+    /// "hits=0" next to an empty miner list right after a deploy.
+    #[test]
+    fn the_cumulative_counters_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("pool-counters-rt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let path = dir.join("state.json");
+        let mut p = funded_pool(154, 1_000);
+        p.hits_accepted = 42;
+        p.spot_ok = 3;
+        p.spot_fail = 1;
+        p.spot_busy = 2;
+        p.miners.push("miner-a".into());
+        p.shares_by_miner.insert("miner-a".into(), 7);
+        p.paid_cum.insert("miner-a".into(), 11);
+        p.paid_hwm.insert("miner-a".into(), 9);
+        let counters = p.counters();
+        save_state_to(&path, &p.obligations, &counters);
+
+        let mut back: Vec<Obligation> = Vec::new();
+        let mut c = PoolCounters::default();
+        load_state_from(&path, &mut back, &mut c).expect("state loads");
+        assert_eq!(back.len(), 1, "the ledger rides in the same file");
+        assert_eq!(c.hits_accepted, 42, "hits survive the restart");
+        assert_eq!(c.spot_ok, 3);
+        assert_eq!(c.spot_fail, 1);
+        assert_eq!(c.spot_busy, 2);
+        assert_eq!(c.miners, vec!["miner-a".to_string()]);
+        assert_eq!(c.shares_by_miner.get("miner-a"), Some(&7));
+        assert_eq!(c.paid_cum.get("miner-a"), Some(&11));
+        assert_eq!(c.paid_hwm.get("miner-a"), Some(&9));
+
+        // an OLD state file (written before the counters rode along) loads
+        // clean: the ledger is intact and the counters start at zero
+        let legacy = dir.join("legacy.json");
+        std::fs::write(
+            &legacy,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "v": 1,
+                "obligations": [{
+                    "height": 154, "finder": "finder1", "expected": 1_000,
+                    "opened_at_h": 100, "opened_at_wall": 1, "liq_h": null,
+                    "state": "Funded", "funded_tx": null, "paid_tx": null,
+                    "fwd_strikes": 0
+                }]
+            }))
+            .unwrap(),
+        )
+        .expect("write legacy state");
+        let mut obs: Vec<Obligation> = Vec::new();
+        let mut c2 = PoolCounters::default();
+        load_state_from(&legacy, &mut obs, &mut c2).expect("legacy state loads");
+        assert_eq!(obs.len(), 1, "the legacy ledger still loads");
+        assert_eq!(c2.hits_accepted, 0, "a legacy file carries no counters");
+        assert!(c2.miners.is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// R2: one settlement per height — once ANY obligation at the
@@ -5126,9 +5441,9 @@ mod settle_pins {
                 fwd_strikes: 2,
             },
         ];
-        save_obligations_to(&path, &obs);
+        save_state_to(&path, &obs, &PoolCounters::default());
         let mut back = Vec::new();
-        load_obligations_from(&path, &mut back).expect("ledger loads");
+        load_state_from(&path, &mut back, &mut PoolCounters::default()).expect("ledger loads");
         assert_eq!(back.len(), 2);
         assert_eq!(back[0].height, 370);
         assert_eq!(back[0].state, ObligationState::Funding);
@@ -5138,7 +5453,8 @@ mod settle_pins {
         assert_eq!(back[1].fwd_strikes, 2);
         // an absent file is an empty ledger, never an error
         let mut empty = Vec::new();
-        load_obligations_from(&dir.join("absent.json"), &mut empty).expect("absent ledger");
+        load_state_from(&dir.join("absent.json"), &mut empty, &mut PoolCounters::default())
+            .expect("absent ledger");
         assert!(empty.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5434,7 +5750,7 @@ mod relay_pacing_tests {
         std::fs::write(&path, serde_json::to_string_pretty(&body).unwrap()).expect("write");
 
         let mut obs: Vec<Obligation> = Vec::new();
-        load_obligations_from(&path, &mut obs).expect("load");
+        load_state_from(&path, &mut obs, &mut PoolCounters::default()).expect("load");
         assert_eq!(obs.len(), 1);
         let migrated = obs[0].opened_at_wall;
         assert!(
@@ -5463,14 +5779,14 @@ mod relay_pacing_tests {
         let mut opened = Obligation::new(372, &finder, 35_000_000_000, 371);
         opened.opened_at_wall = 1_700_000_000; // a fixed stamp we can look for
         let rows = vec![opened];
-        save_obligations_to(&path, &rows);
+        save_state_to(&path, &rows, &PoolCounters::default());
         let text = std::fs::read_to_string(&path).expect("read");
         assert!(
             text.contains("1700000000"),
             "the wall anchor must be persisted: {text}"
         );
         let mut back: Vec<Obligation> = Vec::new();
-        load_obligations_from(&path, &mut back).expect("load");
+        load_state_from(&path, &mut back, &mut PoolCounters::default()).expect("load");
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].opened_at_wall, 1_700_000_000);
         std::fs::remove_dir_all(&dir).ok();

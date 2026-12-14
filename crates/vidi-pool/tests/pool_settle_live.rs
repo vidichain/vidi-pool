@@ -221,15 +221,13 @@ fn addr33(fill: u8) -> [u8; 33] {
     a
 }
 
-/// Mine one block through the pool: template (with optional seal faces) →
-/// assemble → the default nonce (assemble_block seeds a passing one) → hit.
-/// Returns (height, header_hash).
-fn mine_through_pool(
-    pool_addr: &str,
+/// Assemble one block against the node's template (optional seal faces ride
+/// the body) and return (height, face bytes, header hash). No submission.
+fn assemble_one(
     node_rpc: &str,
     finder33: [u8; 33],
     seals: &[SealV03],
-) -> (u64, [u8; 32]) {
+) -> (u64, Vec<u8>, [u8; 32]) {
     let tip: Value = rpc(node_rpc, "{\"tip\":null}");
     let _ = tip["tip"]["height"].as_u64().unwrap();
     // draft the template on the node, carrying our seal faces so the state
@@ -312,6 +310,17 @@ fn mine_through_pool(
     block.header.unit.seed = pow_seed_v03(&block.header, block.header.unit.nonce).unwrap();
     let face = encode_block_v03(&block).unwrap();
     let hash = block_hash_v03(&block).unwrap();
+    (height, face, hash)
+}
+
+/// Mine one block through the pool: assemble → hit. Returns (height, hash).
+fn mine_through_pool(
+    pool_addr: &str,
+    node_rpc: &str,
+    finder33: [u8; 33],
+    seals: &[SealV03],
+) -> (u64, [u8; 32]) {
+    let (height, face, hash) = assemble_one(node_rpc, finder33, seals);
     let hit = rpc(pool_addr, &format!(r#"{{"hit":{{"face":"{}"}}}}"#, to_hex(&face)));
     if hit["hit"]["ok"].as_bool() != Some(true) {
         // diagnostic: the pool swallows the node's reason — ask the node
@@ -322,6 +331,59 @@ fn mine_through_pool(
         );
     }
     (height, hash)
+}
+
+/// Mine one block straight on the node (no pool relay). The pre-fund blocks
+/// use this: they must NOT open pool obligations.
+fn mine_direct(node_rpc: &str, finder33: [u8; 33], seals: &[SealV03]) -> (u64, [u8; 32]) {
+    let (height, face, hash) = assemble_one(node_rpc, finder33, seals);
+    let hit = rpc(node_rpc, &format!(r#"{{"hit":{{"face":"{}"}}}}"#, to_hex(&face)));
+    assert_eq!(
+        hit["hitr"]["ok"].as_bool(),
+        Some(true),
+        "settle: direct node hit h={height}: {hit}"
+    );
+    (height, hash)
+}
+
+/// A miner's seal over one block: claims that block's escrowed coinbase when
+/// a later block carries it (the unregistered-miner inline-pk form).
+fn seal_for(sk: &[u8], pk: &[u8], miner33: [u8; 33], h: u64, hash: [u8; 32]) -> SealV03 {
+    let mut seal = SealV03 {
+        carries_pk: true,
+        miner: miner33,
+        first_height: h,
+        last_height: h,
+        count: 1,
+        block_root: merkle_root(&[seal_leaf(h, &hash)]),
+        pk: Some(pk.to_vec()),
+        sig: Vec::new(),
+    };
+    let msg = seal_msg_bytes(&seal).unwrap();
+    seal.sig = tnet_core::keys::sign(sk, &msg).unwrap();
+    seal
+}
+
+/// Pre-fund a committed finder on the fresh replica chain: two coinbases for
+/// the finder, each released by a following block that carries its seal.
+///
+/// The bootstrap gate admits a committed finder's pool round only when the
+/// finder's spendable balance covers the round's reward PLUS the fee margin
+/// (POOL_FWD_FEE_ALLOWANCE). On a fresh chain the coinbase lands in escrow
+/// and a single released coinbase equals the reward exactly — one margin
+/// short — so the drill mines two sealed pairs, directly on the node (never
+/// through the pool: no obligation opens for these heights).
+fn prefund_finder(node_rpc: &str, sk: &[u8], pk: &[u8], miner33: [u8; 33], want: u64) {
+    for _ in 0..2 {
+        let (hc, hash_c) = mine_direct(node_rpc, miner33, &[]);
+        let seal = seal_for(sk, pk, miner33, hc, hash_c);
+        mine_direct(node_rpc, addr33(0x22), std::slice::from_ref(&seal));
+    }
+    let bal = acct_balance(node_rpc, &to_hex(&miner33));
+    assert!(
+        bal >= want,
+        "pre-fund: finder balance {bal} must clear the bootstrap gate {want}"
+    );
 }
 
 fn acct_balance(node_rpc: &str, addr_hex: &str) -> u64 {
@@ -479,45 +541,48 @@ fn pool_settlement_money_path_on_replica_chain() {
     let sr2 = &rpc_session(&pool_addr, &[hello_line(&sk2, &pk2), share2])[1];
     assert_eq!(sr2["share"]["credited"].as_bool(), Some(true), "share2: {sr2}");
 
-    // ---- Phase A: the happy money path --------------------------------
-    // miner1 mines h1 with its REAL address through the pool → obligation
-    // [1] opens (Funding)
-    let (h1, hash1) = mine_through_pool(
-        &pool_addr,
-        &node_rpc,
-        tnet_core::v03::addr_bytes_of_pk(&pk1),
-        &[],
+    // ---- Pre-fund the committed finders -------------------------------
+    // Both interview finders must clear the bootstrap gate before their
+    // pool round can open (see prefund_finder). miner1 is pre-funded here,
+    // at the start of Phase A; miner2 is done before Phase B needs it.
+    let miner1_33 = tnet_core::v03::addr_bytes_of_pk(&pk1);
+    let miner2_33 = tnet_core::v03::addr_bytes_of_pk(&pk2);
+    let gate_need_1 = tnet_core::v03::coinbase_for(1).0.saturating_add(1_000_000);
+    prefund_finder(&node_rpc, &sk1, &pk1, miner1_33, gate_need_1);
+    // miner2 is pre-funded in the same breath: its Phase B round needs the
+    // gate cleared too, and doing it now keeps Phase B's block height the
+    // very next one after the funding-lading block (h4 == funded_height+1).
+    prefund_finder(&node_rpc, &sk2, &pk2, miner2_33, gate_need_1);
+    let bal_after_prefund = acct_balance(&node_rpc, &addr1);
+    assert!(
+        bal_after_prefund >= gate_need_1,
+        "pre-fund balance {bal_after_prefund} must clear the gate {gate_need_1}"
     );
-    let _ = h1;
+
+    // ---- Phase A: the happy money path --------------------------------
+    // miner1 mines its first POOL round with its REAL address through the
+    // pool → the obligation for that height opens (Funding)
+    let (h1, hash1) = mine_through_pool(&pool_addr, &node_rpc, miner1_33, &[]);
+    let miner33 = miner1_33;
     // a second block carries miner1's seal for h1 → escrow releases.
     // The BLOCK finder is a synthetic (uncommitted) address, so its own
     // round sits Expired — no pollution of the happy path.
-    let miner33 = tnet_core::v03::addr_bytes_of_pk(&pk1);
-    let seal = SealV03 {
-        carries_pk: true, // unregistered miner: the pk rides inline
-        miner: miner33,
-        first_height: 1,
-        last_height: 1,
-        count: 1,
-        block_root: merkle_root(&[seal_leaf(1, &hash1)]),
-        pk: Some(pk1.clone()),
-        sig: Vec::new(),
-    };
-    let mut seal = seal;
-    let msg = seal_msg_bytes(&seal).unwrap();
-    seal.sig = tnet_core::keys::sign(&sk1, &msg).unwrap();
+    let seal = seal_for(&sk1, &pk1, miner33, h1, hash1);
     let (h2, _hash2) = mine_through_pool(&pool_addr, &node_rpc, addr33(0x22), std::slice::from_ref(&seal));
-    assert_eq!(h2, 2);
+    assert_eq!(h2, h1 + 1);
 
     // the poller observes liquidity (balance ≥ expected − allowance)
     let reward1 = tnet_core::v03::coinbase_for(1).0;
     wait_for(
-        || acct_balance(&node_rpc, &addr1) > 0,
+        || acct_balance(&node_rpc, &addr1) > bal_after_prefund,
         20,
         "escrow release (seal accepted)",
     );
     let bal1 = acct_balance(&node_rpc, &addr1);
-    assert!(bal1 >= reward1.saturating_sub(1_000_000), "liquidity: bal={bal1} reward={reward1}");
+    assert!(
+        bal1 >= bal_after_prefund + reward1.saturating_sub(1_000_000),
+        "liquidity: bal={bal1} prefund={bal_after_prefund} reward={reward1}"
+    );
     // the pool's poller must observe the liquidity FIRST — the forwarding
     // clock starts here (this is the r2 fix: balance-backed, not hit-backed)
     wait_for(
@@ -527,13 +592,13 @@ fn pool_settlement_money_path_on_replica_chain() {
                 .as_array()
                 .and_then(|r| {
                     r.iter()
-                        .find(|o| o["height"].as_u64() == Some(1))
+                        .find(|o| o["height"].as_u64() == Some(h1))
                         .map(|o| o["state"].as_str() == Some("Liquid"))
                 })
                 .unwrap_or(false)
         },
         20,
-        "obligation[1] Liquid (liquidity clock started)",
+        "obligation Liquid (liquidity clock started)",
     );
 
     // the forwarding transfer: miner1 → pool wallet, a real on-chain tx
@@ -640,8 +705,8 @@ fn pool_settlement_money_path_on_replica_chain() {
     // the finder reports its forward; the pool attributes it PER TX and pays.
     // The fwd rides a connection that proved the finder's identity.
     let fwd_body = format!(
-        r#"{{"fwd":{{"tx_id":"{}","height":1,"from":"{}"}}}}"#,
-        tx_id, addr1
+        r#"{{"fwd":{{"tx_id":"{}","height":{},"from":"{}"}}}}"#,
+        tx_id, h1, addr1
     );
     let fwd = &rpc_session(&pool_addr, &[hello_line(&sk1, &pk1), fwd_body])[1];
     assert_eq!(fwd["fwd"]["ok"].as_bool(), Some(true), "fwd: {fwd}");
@@ -654,7 +719,7 @@ fn pool_settlement_money_path_on_replica_chain() {
     let pre_payout = acct_balance(&node_rpc, &addr1);
     let st: Value = rpc_line(&pool_addr, "{\"stats\":null}");
     let rounds = st["stats"]["rounds"].as_array().unwrap();
-    let r1 = rounds.iter().find(|o| o["height"].as_u64() == Some(1)).unwrap();
+    let r1 = rounds.iter().find(|o| o["height"].as_u64() == Some(h1)).unwrap();
     assert_eq!(r1["state"].as_str(), Some("Paid"), "round1 state: {st}");
     assert!(r1["paid_tx"].as_str().is_some(), "round1 paid_tx: {st}");
     assert_eq!(st["stats"]["rounds_paid"].as_u64(), Some(1), "rounds_paid: {st}");
@@ -664,21 +729,79 @@ fn pool_settlement_money_path_on_replica_chain() {
         .filter_map(|e| e.ok())
         .collect();
     assert!(
-        receipts.iter().any(|e| e.file_name().to_string_lossy().contains("settle-1")),
+        receipts
+            .iter()
+            .any(|e| e.file_name().to_string_lossy().contains(&format!("settle-{h1}"))),
         "settlement receipt written: {:?}",
         receipts.iter().map(|e| e.file_name()).collect::<Vec<_>>()
     );
 
     // ---- Phase B: the delinquent finder --------------------------------
-    // miner2 mines a block with its REAL address (obligation opens), seals
-    // its escrow (goes liquid), and NEVER forwards: the deadline fires →
-    // forfeit + strike.
-    let (h4, hash4) = mine_through_pool(
-        &pool_addr,
-        &node_rpc,
-        tnet_core::v03::addr_bytes_of_pk(&pk2),
-        &[],
+    // The forward deadline is WALL-CLOCK HOURS now (fwd_deadline_h × 3600s),
+    // so the drill cannot wait it out on a live pool. Restart the pool on
+    // the same state files with a ZERO-hour deadline: the first poller pass
+    // that observes the round Liquid advances it straight to Delinquent
+    // (liquidity observation and the deadline step share one pass), which is
+    // the exact production transition minus the waiting.
+    //
+    // The state file is written by the poller each pass, so make sure the
+    // Paid round is ON DISK before the kill — a restart must restore the
+    // settled ledger, not the pre-forward Funding row.
+    let state_path = dir.join("pool-obligations.json");
+    wait_for(
+        || {
+            fs::read_to_string(&state_path)
+                .map(|t| t.contains("\"Paid\""))
+                .unwrap_or(false)
+        },
+        10,
+        "state file persisted the Paid round",
     );
+    drop(pool);
+    let pool_out2 = dir.join("pool-stdout2.log");
+    let pool = ChildGuard {
+        child: Command::new(exe_pool)
+            .env("POOL_LISTEN", "127.0.0.1:0")
+            .env("POOL_NODE", &node_rpc)
+            .env("POOL_WINDOW_FILE", dir.join("pool-window.json"))
+            .env("POOL_STATE_FILE", dir.join("pool-obligations.json"))
+            .env("POOL_ROSTER_FILE", dir.join("pool-rosters.json"))
+            .env("POOL_SETTLE", "on")
+            .env("POOL_INDEX", &index_addr)
+            .env("POOL_WATCH", "off")
+            .env("POOL_WALLET_KEY", &key_path)
+            .env("POOL_POLL_S", "1")
+            .env("POOL_TIP_TTL_S", "1")
+            .env("POOL_FWD_DEADLINE_H", "0")
+            .env("POOL_LIQ_CAP_H", "30")
+            .env("POOL_FWD_FEE_ALLOWANCE", "1000000")
+            .env("POOL_RECEIPT_DIR", &receipt_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(File::create(&pool_out2).unwrap()))
+            .stderr(Stdio::from(File::create(dir.join("pool-stderr2.log")).unwrap()))
+            .spawn()
+            .expect("settle: spawn pool (phase B)"),
+    };
+    let pool_addr = wait_listening_port(
+        &pool_out2,
+        "vidi-pool listening on ",
+        &dir.join("pool-stderr2.log"),
+        60,
+    );
+    // The commitment set is per process: a restarted pool has forgotten
+    // every finder's committed hello, so miner2 must re-arm it before its
+    // hit or the round would open Expired instead of Funding.
+    let rehello = rpc_line(&pool_addr, &hello_line(&sk2, &pk2));
+    assert_eq!(
+        rehello["hello"]["committed"].as_bool(),
+        Some(true),
+        "miner2 committed hello after the pool restart: {rehello}"
+    );
+
+    // miner2 mines a block with its REAL address through the pool
+    // (obligation opens), seals its escrow (goes liquid), and NEVER
+    // forwards: the zero-hour deadline fires → forfeit + strike.
+    let (h4, hash4) = mine_through_pool(&pool_addr, &node_rpc, miner2_33, &[]);
     assert_eq!(h4, funded_height + 1);
     // payout arrival, anchored on chain: h4's template carried the pool's
     // payout batch (and the body now carries the template txs), so the
@@ -707,43 +830,12 @@ fn pool_settlement_money_path_on_replica_chain() {
     assert!(disclosed > 0, "pool discloses a real payout for miner1: {stp}");
     assert!(
         paid1 > 0 && paid1 <= disclosed,
-        "on-chain payout {paid1} must land and stay within the disclosed \
-         gross {disclosed} (net-pay scales down, never up)"
+        "on-chain payout {paid1} must land and stay within the disclosed gross {disclosed} (net-pay scales down, never up)"
     );
-    let miner33_2 = tnet_core::v03::addr_bytes_of_pk(&pk2);
-    let seal2 = SealV03 {
-        carries_pk: true,
-        miner: miner33_2,
-        first_height: h4,
-        last_height: h4,
-        count: 1,
-        block_root: merkle_root(&[seal_leaf(h4, &hash4)]),
-        pk: Some(pk2.clone()),
-        sig: Vec::new(),
-    };
-    let mut seal2 = seal2;
-    let msg2 = seal_msg_bytes(&seal2).unwrap();
-    seal2.sig = tnet_core::keys::sign(&sk2, &msg2).unwrap();
+    let seal2 = seal_for(&sk2, &pk2, miner2_33, h4, hash4);
     mine_through_pool(&pool_addr, &node_rpc, addr33(0x22), std::slice::from_ref(&seal2));
-    wait_for(
-        || {
-            let st: Value = rpc_line(&pool_addr, "{\"stats\":null}");
-            st["stats"]["rounds"]
-                .as_array()
-                .and_then(|r| {
-                    r.iter()
-                        .find(|o| o["height"].as_u64() == Some(h4))
-                        .map(|o| o["state"].as_str() == Some("Liquid"))
-                })
-                .unwrap_or(false)
-        },
-        20,
-        "obligation[h4] Liquid",
-    );
-    // mine past the forwarding deadline (liq + 3)
-    for _ in 0..4 {
-        mine_through_pool(&pool_addr, &node_rpc, addr33(0x22), &[]);
-    }
+    // with the zero-hour deadline the round is Delinquent by the time the
+    // poll observes it Liquid — wait for the terminal face itself.
     wait_for(
         || {
             let st: Value = rpc_line(&pool_addr, "{\"stats\":null}");
