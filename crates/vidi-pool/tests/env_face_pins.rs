@@ -54,6 +54,11 @@ fn spawn_pool(extra: &[(&str, &str)]) -> (ReapGuard, Receiver<String>) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_vidi-pool"));
     c.env("POOL_LISTEN", "127.0.0.1:0")
         .env("POOL_NODE", "127.0.0.1:1")
+        // mainnet is TLS-only: the node face builds at boot and refuses an
+        // empty pin list, so the drill pins the dead loopback node to a
+        // dummy fingerprint (the dial itself never happens in this test).
+        .env("TN_NODE_TLS", "1")
+        .env("TN_NODE_PIN", "0000000000000000")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -82,6 +87,9 @@ fn listening_line(child: &mut ReapGuard, rx: &Receiver<String>) -> String {
     loop {
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(line) if line.starts_with("vidi-pool listening on") => return line,
+            // the node-RPC TLS plane line prints on the startup face beside
+            // the listening line (mainnet is TLS-on by default)
+            Ok(line) if line.starts_with("vidi-pool node rpc plane:") => {}
             Ok(line) => panic!("pool spoke before listening: {line}"),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -100,6 +108,11 @@ fn run_pool_to_exit(extra: &[(&str, &str)]) -> (i32, String) {
     let mut c = Command::new(env!("CARGO_BIN_EXE_vidi-pool"));
     c.env("POOL_LISTEN", "127.0.0.1:0")
         .env("POOL_NODE", "127.0.0.1:1")
+        // mainnet is TLS-only: the node face builds at boot and refuses an
+        // empty pin list, so the drill pins the dead loopback node to a
+        // dummy fingerprint (the dial itself never happens in this test).
+        .env("TN_NODE_TLS", "1")
+        .env("TN_NODE_PIN", "0000000000000000")
         .stdin(Stdio::null());
     for (k, v) in extra {
         c.env(k, v);

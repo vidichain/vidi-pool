@@ -35,6 +35,8 @@ use tnet_core::v03::{
     pow_seed_v03, seal_leaf, seal_msg_bytes, AssembleParams, BodyV03, SealV03,
 };
 
+mod common;
+
 fn now_unix() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
 }
@@ -102,6 +104,11 @@ fn wait_listening_port(stdout_path: &Path, marker: &str, stderr_path: &Path, cap
 }
 
 fn rpc(addr: &str, body: &str) -> Value {
+    // the replica node's RPC plane is TLS-only on mainnet (pin-first dial);
+    // the pool listener itself stays line-JSON plaintext
+    if common::is_node(addr) {
+        return common::node_rpc(addr, body);
+    }
     let s = TcpStream::connect(addr).expect("settle: connect");
     s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let mut w = s.try_clone().unwrap();
@@ -451,6 +458,10 @@ fn pool_settlement_money_path_on_replica_chain() {
             .expect("settle: spawn node"),
     };
     let node_rpc = wait_listening_port(&node_log, "node rpc listening on ", &dir.join("node-stderr.log"), 60);
+    // mainnet nodes are TLS-only: read the cert fingerprint off the node's
+    // startup line and dial it pinned (the pool gets the same pin via env)
+    let node_fp = common::wait_node_fingerprint(&node_log, &dir.join("node-stderr.log"), 60);
+    common::arm_node_tls(&node_rpc, &node_fp);
 
     // pool wallet + two real miner keys
     let (wsk, wpk) = tnet_core::keys::keypair_from_seed(&[0xAAu8; 32]);
@@ -477,6 +488,8 @@ fn pool_settlement_money_path_on_replica_chain() {
         child: Command::new(exe_pool)
             .env("POOL_LISTEN", "127.0.0.1:0")
             .env("POOL_NODE", &node_rpc)
+            .env("TN_NODE_TLS", "1")
+            .env("TN_NODE_PIN", &node_fp)
             // isolate every persisted face into the scratch dir: a pool
             // that inherits the cargo cwd would restore a PREVIOUS run's
             // window and settle a roster carrying ghosts from it
@@ -763,6 +776,8 @@ fn pool_settlement_money_path_on_replica_chain() {
         child: Command::new(exe_pool)
             .env("POOL_LISTEN", "127.0.0.1:0")
             .env("POOL_NODE", &node_rpc)
+            .env("TN_NODE_TLS", "1")
+            .env("TN_NODE_PIN", &node_fp)
             .env("POOL_WINDOW_FILE", dir.join("pool-window.json"))
             .env("POOL_STATE_FILE", dir.join("pool-obligations.json"))
             .env("POOL_ROSTER_FILE", dir.join("pool-rosters.json"))

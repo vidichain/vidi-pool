@@ -25,6 +25,8 @@ use tnet_core::v03::{
 };
 use tnet_core::START_BITS;
 
+mod common;
+
 fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -128,6 +130,11 @@ fn rpc_session(addr: &str, lines: &[String]) -> Vec<Value> {
 }
 
 fn rpc(addr: &str, body: &str) -> Value {
+    // the replica node's RPC plane is TLS-only on mainnet (pin-first dial);
+    // the pool listener itself stays line-JSON plaintext
+    if common::is_node(addr) {
+        return common::node_rpc(addr, body);
+    }
     let s = TcpStream::connect(addr).expect("connect");
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
     let mut w = s.try_clone().unwrap();
@@ -225,6 +232,10 @@ fn pool_v03_live_against_replica_node() {
         &dir.join("node-stderr.log"),
         60,
     );
+    // mainnet nodes are TLS-only: read the cert fingerprint off the node's
+    // startup line and dial it pinned (the pool gets the same pin via env)
+    let node_fp = common::wait_node_fingerprint(&node_log, &dir.join("node-stderr.log"), 60);
+    common::arm_node_tls(&node_rpc, &node_fp);
 
     // ---- pool server (spare port, node face pointed at the replica) ----
     // the pool accepts `127.0.0.1:0` and echoes the bound
@@ -237,6 +248,8 @@ fn pool_v03_live_against_replica_node() {
         child: Command::new(exe_pool)
             .env("POOL_LISTEN", "127.0.0.1:0")
             .env("POOL_NODE", &node_rpc)
+            .env("TN_NODE_TLS", "1")
+            .env("TN_NODE_PIN", &node_fp)
             // isolate every persisted face into the scratch dir: a pool
             // that inherits the cargo cwd would restore a PREVIOUS run's
             // window and settle a roster carrying ghosts from it

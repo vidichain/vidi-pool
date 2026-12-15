@@ -1095,6 +1095,24 @@ fn line_json_call(addr: &str, msg: &Value, timeout_s: u64) -> Option<Value> {
     }
 }
 
+/// The local vidi-index face is a plaintext line-JSON loopback service
+/// (`vidi-index serve 127.0.0.1:9141`): it has no TLS listener, so index
+/// dials stay plaintext. Only the node RPC dial carries the TLS face —
+/// wrapping the index in the node's pinned TLS client would make every
+/// forward lookup fail on a non-test network.
+fn index_line_json_call(addr: &str, msg: &Value, timeout_s: u64) -> Option<Value> {
+    let s = TcpStream::connect(addr).ok()?;
+    s.set_read_timeout(Some(Duration::from_secs(timeout_s))).ok()?;
+    let mut w = &s;
+    w.write_all(format!("{msg}\n").as_bytes()).ok()?;
+    let mut r = BufReader::new(s);
+    let mut line = String::new();
+    match r.read_line(&mut line) {
+        Ok(n) if n > 0 => serde_json::from_str(line.trim()).ok(),
+        _ => None,
+    }
+}
+
 fn node_call(node: &str, msg: Value) -> Value {
     line_json_call(node, &msg, 30)
         .unwrap_or_else(|| json!({"err": "node unreachable"}))
@@ -2574,7 +2592,7 @@ fn verify_fwd(p: &mut Pool, finder: &str, _height: u64, tx_id: &str) -> FwdVerdi
                 .into(),
         );
     };
-    let resp = line_json_call(&ix, &json!({"tx": {"id": tx_id}}), 10)
+    let resp = index_line_json_call(&ix, &json!({"tx": {"id": tx_id}}), 10)
         .unwrap_or_else(|| json!({"tx_r": {"found": false}}));
     if resp["tx_r"]["found"].as_bool().unwrap_or(false) {
         let tx = &resp["tx_r"]["tx"];
@@ -3473,7 +3491,7 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                         // scan give an older Liquid round its own leftovers.
                         for (txid, finder, h) in pending {
                             let Some(lr) =
-                                line_json_call(&ix, &json!({"tx": {"id": txid}}), 10)
+                                index_line_json_call(&ix, &json!({"tx": {"id": txid}}), 10)
                             else {
                                 continue;
                             };
@@ -3566,7 +3584,7 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                                 spent
                             };
                             let Some(ar) =
-                                line_json_call(&ix, &json!({"addr": {"a": display_addr(&wallet_addr), "limit": 200}}), 10)
+                                index_line_json_call(&ix, &json!({"addr": {"a": display_addr(&wallet_addr), "limit": 200}}), 10)
                             else {
                                 continue;
                             };
@@ -3585,7 +3603,7 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                                 }
                                 // per-tx re-check: the event face is a summary
                                 let Some(lr) =
-                                    line_json_call(&ix, &json!({"tx": {"id": txid}}), 10)
+                                    index_line_json_call(&ix, &json!({"tx": {"id": txid}}), 10)
                                 else {
                                     continue;
                                 };
@@ -3701,7 +3719,7 @@ fn settlement_poller(state: Arc<Mutex<Pool>>) {
                 flight
             {
                 if let Some(ix) = ix {
-                    let found = line_json_call(&ix, &json!({"tx": {"id": tx_id}}), 10)
+                    let found = index_line_json_call(&ix, &json!({"tx": {"id": tx_id}}), 10)
                         .map(|v| v["tx_r"]["found"].as_bool().unwrap_or(false))
                         .unwrap_or(false);
                     if found {
