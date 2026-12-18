@@ -1,5 +1,30 @@
 # vidi-pool — pooled mining for VIDI
 
+> **⚠️ UNMAINTAINED — the official pool is being decommissioned.**
+>
+> This repo is **no longer maintained**, and the official pool it backs will
+> be taken offline soon. The reason is focus: the developers are putting
+> their entire effort into building and maintaining the network itself —
+> the protocol, the node, the miner, the surrounding tooling — and an
+> always-on pool operation is a standing operational burden that competes
+> with that work. The pool charges no fee and the protocol levies no block
+> tax, so there is no revenue that funds pool upkeep either; running it as
+> a courtesy service was always donated time, and donated time now goes to
+> the chain.
+>
+> **Nothing in the protocol changes.** The permanent 70% miner / 30% staker /
+> 0% developer split stands exactly as designed. This code stays fully open
+> source (Apache-2.0) and remains a working pool implementation — it is not
+> archived for reading only.
+>
+> If you mine VIDI:
+>
+> - **join a community pool** — same client setup, just a different pool address;
+> - **run your own pool** — fork this repo and deploy it as-is;
+> - **mine solo** — point your miner at your own node.
+>
+> Mining guide: https://vidichain.com/mine · Project: https://github.com/vidichain
+
 Pooled mining gives small miners smooth payouts. `vidi-pool` lets miners
 point their block submissions at a pool instead of directly at a node:
 shares (units meeting a share target 4 bits weaker than the network
